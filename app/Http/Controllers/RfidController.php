@@ -3,7 +3,10 @@
 namespace App\Http\Controllers;
 
 use App\Models\BankWargaRekening;
+use App\Models\IotDevice;
+use App\Models\IotFunction;
 use App\Models\IotKoperasiScan;
+use App\Models\KoperasiAnggota;
 use App\Models\Tagihan;
 use App\Models\User;
 use Illuminate\Http\Request;
@@ -23,6 +26,131 @@ class RfidController extends Controller
     }
 
     /**
+     * Catat device yang belum terdaftar agar Admin bisa mendaftarkannya dengan 1 klik
+     */
+    private function rememberUnknownDevice(string $deviceId, ?string $ip = null): void
+    {
+        if (empty($deviceId)) return;
+        $unknown = Cache::get('unregistered_iot_devices', []);
+        $unknown[$deviceId] = [
+            'device_id' => $deviceId,
+            'ip' => $ip,
+            'last_seen' => now()->format('H:i:s'),
+        ];
+        Cache::put('unregistered_iot_devices', $unknown, now()->addMinutes(10));
+    }
+
+    /**
+     * Pemroses terpusat untuk tap kartu RFID multifungsi berdasarkan konfigurasi Device & Fungsi di database
+     */
+    private function processCardTap(string $cleanUid, string $deviceId): array
+    {
+        $device = null;
+        if (Schema::hasTable('iot_devices')) {
+            $device = IotDevice::with('fungsi')->where('device_id', $deviceId)->first();
+        }
+
+        if ($device) {
+            if (!$device->is_active) {
+                return [
+                    'blocked' => true,
+                    'message' => "Perangkat IoT [{$deviceId}] sedang dinonaktifkan oleh Admin.",
+                ];
+            }
+            $device->update(['last_seen_at' => now()]);
+            $kodeFungsi = $device->fungsi?->kode_fungsi ?? 'REGISTER_EKTP';
+            $namaFungsi = $device->fungsi?->nama_fungsi ?? 'Pendaftaran e-KTP & Bank Warga';
+            $butuhTerdaftar = $device->fungsi ? (bool) $device->fungsi->butuh_kartu_terdaftar : false;
+        } else {
+            $this->rememberUnknownDevice($deviceId);
+            $isPortalName = str_contains(strtolower($deviceId), 'portal') || str_contains(strtolower($deviceId), 'gerbang');
+            $kodeFungsi = $isPortalName ? 'PORTAL_GERBANG' : 'REGISTER_EKTP';
+            $namaFungsi = $isPortalName ? 'Sensor Portal Gerbang Perumahan' : 'Pendaftaran e-KTP & Bank Warga';
+            $butuhTerdaftar = $isPortalName;
+        }
+
+        $user = User::where('rfid_uid', $cleanUid)->first();
+
+        $scanInfo = [
+            'rfid_uid' => $cleanUid,
+            'device_id' => $deviceId,
+            'kode_fungsi' => $kodeFungsi,
+            'nama_fungsi' => $namaFungsi,
+            'scanned_at' => now()->toIso8601String(),
+            'scanned_time' => now()->format('H:i:s'),
+            'registered' => (bool) $user,
+            'user_nama' => $user ? $user->nama : null,
+            'user_nik' => $user ? $user->nik : null,
+            'user_id' => $user ? $user->id : null,
+        ];
+        Cache::put('last_rfid_uid', $cleanUid, 30);
+        Cache::put('latest_rfid_scan', $scanInfo, now()->addMinutes(5));
+
+        if (Schema::hasTable('iot_koperasi_scans')) {
+            try {
+                $payloadLog = [
+                    'device_id' => $deviceId,
+                    'nik' => $user ? $user->nik : null,
+                    'rfid_uid' => $cleanUid,
+                    'id_user' => $user ? $user->id : null,
+                    'status' => $user ? 'processed' : 'unregistered',
+                    'scanned_at' => now(),
+                ];
+                if (Schema::hasColumn('iot_koperasi_scans', 'kode_fungsi')) {
+                    $payloadLog['kode_fungsi'] = $kodeFungsi;
+                }
+                IotKoperasiScan::create($payloadLog);
+            } catch (\Throwable $e) {
+            }
+        }
+
+        $saldoBankWarga = 0;
+        $nomorRekening = '-';
+        $tunggakanIuran = 0;
+        $isKoperasiAktif = false;
+
+        if ($user) {
+            if (Schema::hasTable('bank_warga_rekening')) {
+                $rek = BankWargaRekening::getOrCreateForUser($user, 'iot_tap_ktp');
+                if (empty($rek->rfid_uid)) {
+                    $rek->update(['rfid_uid' => $cleanUid]);
+                }
+                $saldoBankWarga = (float) $rek->saldo;
+                $nomorRekening = $rek->nomor_rekening;
+            }
+            if (Schema::hasTable('tagihan')) {
+                $tunggakanIuran = Tagihan::where('id_user', $user->id)
+                    ->where('status_bayar', 'Belum Lunas')
+                    ->count();
+            }
+            if (Schema::hasTable('koperasi_anggota')) {
+                $isKoperasiAktif = KoperasiAnggota::where('id_user', $user->id)->where('status', 'aktif')->exists();
+            }
+        }
+
+        $accessGranted = $butuhTerdaftar ? (bool) $user : true;
+        $bukaPortal = ($kodeFungsi === 'PORTAL_GERBANG') && (bool) $user;
+
+        return [
+            'blocked' => false,
+            'uid' => $cleanUid,
+            'device_id' => $deviceId,
+            'kode_fungsi' => $kodeFungsi,
+            'nama_fungsi' => $namaFungsi,
+            'butuh_terdaftar' => $butuhTerdaftar,
+            'user' => $user,
+            'registered' => (bool) $user,
+            'access_granted' => $accessGranted,
+            'buka_portal' => $bukaPortal,
+            'akses_portal' => $user ? 'DIIZINKAN' : 'DITOLAK',
+            'saldo_bank_warga' => $saldoBankWarga,
+            'nomor_rekening' => $nomorRekening,
+            'tunggakan_iuran' => $tunggakanIuran,
+            'koperasi_aktif' => $isKoperasiAktif,
+        ];
+    }
+
+    /**
      * Endpoint API Utama untuk ESP32 RC-522 saat Kartu Ditap
      * Method: POST /api/iot/rfid/tap
      */
@@ -39,65 +167,27 @@ class RfidController extends Controller
             ], 400);
         }
 
-        // Cari user pemilik kartu
-        $user = User::where('rfid_uid', $cleanUid)->first();
-
-        // Simpan ke Cache sebagai scan kartu terakhir (aktif selama 5 menit) untuk auto-detect di UI Web
-        $scanInfo = [
-            'rfid_uid' => $cleanUid,
-            'device_id' => $deviceId,
-            'scanned_at' => now()->toIso8601String(),
-            'scanned_time' => now()->format('H:i:s'),
-            'registered' => (bool) $user,
-            'user_nama' => $user ? $user->nama : null,
-            'user_nik' => $user ? $user->nik : null,
-            'user_id' => $user ? $user->id : null,
-        ];
-        Cache::put('latest_rfid_scan', $scanInfo, now()->addMinutes(5));
-
-        // Catat ke log IoT jika tabel tersedia
-        if (Schema::hasTable('iot_koperasi_scans')) {
-            try {
-                IotKoperasiScan::create([
-                    'device_id' => $deviceId,
-                    'nik' => $user ? $user->nik : null,
-                    'rfid_uid' => $cleanUid,
-                    'id_user' => $user ? $user->id : null,
-                    'status' => $user ? 'processed' : 'unregistered',
-                    'scanned_at' => now(),
-                ]);
-            } catch (\Throwable $e) {
-                // Jangan gagalkan response jika logging terkendala
-            }
+        $res = $this->processCardTap($cleanUid, $deviceId);
+        if (!empty($res['blocked'])) {
+            return response()->json([
+                'status' => 'denied',
+                'access_granted' => false,
+                'buka_portal' => false,
+                'message' => $res['message'],
+            ], 403);
         }
 
-        // KASUS 1: Kartu SUDAH terhubung ke warga
+        $user = $res['user'];
         if ($user) {
-            $saldoBankWarga = 0;
-            $nomorRekening = '-';
-            if (Schema::hasTable('bank_warga_rekening')) {
-                $rek = BankWargaRekening::getOrCreateForUser($user, 'iot_tap_ktp');
-                if (empty($rek->rfid_uid)) {
-                    $rek->update(['rfid_uid' => $cleanUid]);
-                }
-                $saldoBankWarga = (float) $rek->saldo;
-                $nomorRekening = $rek->nomor_rekening;
-            }
-
-            $tunggakanIuran = 0;
-            if (Schema::hasTable('tagihan')) {
-                $tunggakanIuran = Tagihan::where('id_user', $user->id)
-                    ->where('status_bayar', 'Belum Lunas')
-                    ->count();
-            }
-
             return response()->json([
                 'status' => 'success',
                 'registered' => true,
+                'fungsi_aktif' => $res['kode_fungsi'],
+                'nama_fungsi' => $res['nama_fungsi'],
                 'access_granted' => true,
-                'buka_portal' => true,
+                'buka_portal' => $res['buka_portal'] || $res['kode_fungsi'] === 'REGISTER_EKTP',
                 'akses_portal' => 'DIIZINKAN',
-                'message' => "Akses Portal Perumahan DIIZINKAN untuk warga: {$user->nama}",
+                'message' => "[{$res['nama_fungsi']}] Kartu terverifikasi milik warga: {$user->nama}",
                 'rfid_uid' => $cleanUid,
                 'data' => [
                     'user_id' => $user->id,
@@ -108,25 +198,28 @@ class RfidController extends Controller
                     'rw' => $user->rw,
                     'role' => $user->role,
                     'status_keluarga' => $user->status_keluarga,
-                    'saldo_bank_warga' => $saldoBankWarga,
-                    'saldo_bank_warga_format' => 'Rp ' . number_format($saldoBankWarga, 0, ',', '.'),
-                    'tagihan_belum_lunas' => $tunggakanIuran,
+                    'nomor_rekening' => $res['nomor_rekening'],
+                    'saldo_bank_warga' => $res['saldo_bank_warga'],
+                    'saldo_bank_warga_format' => 'Rp ' . number_format($res['saldo_bank_warga'], 0, ',', '.'),
+                    'tagihan_belum_lunas' => $res['tunggakan_iuran'],
+                    'koperasi_aktif' => $res['koperasi_aktif'],
                     'scanned_at' => now()->toIso8601String(),
                 ],
             ], 200);
         }
 
-        // KASUS 2: Kartu BELUM terhubung (Proteksi Akses Portal Ditolak)
         return response()->json([
             'status' => 'denied',
             'registered' => false,
+            'fungsi_aktif' => $res['kode_fungsi'],
+            'nama_fungsi' => $res['nama_fungsi'],
             'access_granted' => false,
             'buka_portal' => false,
             'akses_portal' => 'DITOLAK',
             'message' => "AKSES DITOLAK! Kartu e-KTP UID {$cleanUid} belum terdaftar di akun warga E-RW.",
             'rfid_uid' => $cleanUid,
             'device_id' => $deviceId,
-            'hint' => 'Login ke web E-RW -> Profil Akun lalu scan e-KTP untuk mendaftarkan kartu Anda.',
+            'hint' => 'Bawa e-KTP ke Pos RT/Admin untuk didaftarkan melalui Portal IoT.',
         ], 403);
     }
 
@@ -331,58 +424,38 @@ class RfidController extends Controller
             ], 422);
         }
 
-        // Cari warga pemilik kartu
-        $user = User::where('rfid_uid', $uid)->first();
-
-        // Simpan sementara di Cache untuk auto-fill & real-time listener web E-RW
-        Cache::put('last_rfid_uid', $uid, 30);
-        Cache::put('latest_rfid_scan', [
-            'rfid_uid' => $uid,
-            'device_id' => $deviceId,
-            'scanned_at' => now()->toIso8601String(),
-            'scanned_time' => now()->format('H:i:s'),
-            'registered' => (bool) $user,
-            'user_nama' => $user ? $user->nama : null,
-            'user_nik' => $user ? $user->nik : null,
-            'user_id' => $user ? $user->id : null,
-        ], now()->addMinutes(5));
-
-        // Catat ke log IoT
-        if (Schema::hasTable('iot_koperasi_scans')) {
-            try {
-                IotKoperasiScan::create([
-                    'device_id' => $deviceId,
-                    'nik' => $user ? $user->nik : null,
-                    'rfid_uid' => $uid,
-                    'id_user' => $user ? $user->id : null,
-                    'status' => $user ? 'processed' : 'unregistered',
-                    'scanned_at' => now(),
-                ]);
-            } catch (\Throwable $e) {
-            }
+        $res = $this->processCardTap($uid, $deviceId);
+        if (!empty($res['blocked'])) {
+            return response()->json([
+                'success' => false,
+                'message' => $res['message'],
+            ], 403);
         }
 
-        if ($user && Schema::hasTable('bank_warga_rekening')) {
-            $rek = BankWargaRekening::getOrCreateForUser($user, 'iot_tap_ktp');
-            if (empty($rek->rfid_uid)) {
-                $rek->update(['rfid_uid' => $uid]);
-            }
-        }
+        $user = $res['user'];
 
         return response()->json([
             'success' => true,
             'message' => $user
-                ? "Kartu berhasil dibaca ({$user->nama})"
-                : 'Kartu berhasil dibaca',
+                ? "[{$res['nama_fungsi']}] Kartu berhasil dibaca ({$user->nama})"
+                : "[{$res['nama_fungsi']}] Kartu berhasil dibaca",
             'uid' => $uid,
             'device_id' => $deviceId,
-            'registered' => (bool) $user,
+            'fungsi_aktif' => $res['kode_fungsi'],
+            'nama_fungsi' => $res['nama_fungsi'],
+            'registered' => $res['registered'],
+            'access_granted' => $res['access_granted'],
+            'buka_portal' => $res['buka_portal'],
+            'akses_portal' => $res['akses_portal'],
             'user' => $user ? [
                 'id' => $user->id,
                 'nama' => $user->nama,
                 'nik' => $user->nik,
                 'rt' => $user->rt,
                 'rw' => $user->rw,
+                'nomor_rekening' => $res['nomor_rekening'],
+                'saldo_bank_warga' => $res['saldo_bank_warga'],
+                'tagihan_belum_lunas' => $res['tunggakan_iuran'],
             ] : null,
         ], 200);
     }
@@ -399,15 +472,38 @@ class RfidController extends Controller
             ], 401);
         }
 
+        $deviceId = (string) $request->input('device_id', 'esp32-scanner');
+        $ip = $request->input('ip');
+
         Cache::put('rfid_device_online', true, 15);
         Cache::put('rfid_device_info', [
-            'device_id' => $request->input('device_id'),
-            'ip' => $request->input('ip'),
+            'device_id' => $deviceId,
+            'ip' => $ip,
             'last_seen' => now()->toIso8601String(),
         ], 15);
 
+        $fungsiAktif = null;
+        if (Schema::hasTable('iot_devices')) {
+            $device = IotDevice::with('fungsi')->where('device_id', $deviceId)->first();
+            if ($device) {
+                $device->update([
+                    'ip_address' => $ip ?: $device->ip_address,
+                    'last_seen_at' => now(),
+                ]);
+                $fungsiAktif = [
+                    'kode_fungsi' => $device->fungsi?->kode_fungsi,
+                    'nama_fungsi' => $device->fungsi?->nama_fungsi,
+                    'is_active' => $device->is_active,
+                ];
+            } else {
+                $this->rememberUnknownDevice($deviceId, $ip);
+            }
+        }
+
         return response()->json([
             'status' => 'online',
+            'device_id' => $deviceId,
+            'fungsi_aktif' => $fungsiAktif,
         ], 200);
     }
 
@@ -418,19 +514,40 @@ class RfidController extends Controller
     public function portalIot()
     {
         $user = auth()->user();
-        $wargaList = $user->isAdmin()
+        $isAdmin = $user->isAdmin();
+
+        $wargaList = $isAdmin
             ? User::orderBy('nama')->get(['id', 'nama', 'nik', 'rt', 'rw', 'rfid_uid'])
             : collect();
 
-        $registeredCards = $user->isAdmin()
+        $registeredCards = $isAdmin
             ? User::whereNotNull('rfid_uid')->where('rfid_uid', '!=', '')->orderBy('nama')->get(['id', 'nama', 'nik', 'rt', 'rw', 'rfid_uid'])
             : ($user->rfid_uid ? collect([$user]) : collect());
 
+        $devices = ($isAdmin && Schema::hasTable('iot_devices'))
+            ? IotDevice::with('fungsi')->orderBy('id')->get()
+            : collect();
+
+        $functions = ($isAdmin && Schema::hasTable('iot_functions'))
+            ? IotFunction::orderBy('id')->get()
+            : collect();
+
+        $detectedNewDevices = $isAdmin ? Cache::get('unregistered_iot_devices', []) : [];
         $deviceOnline = (bool) Cache::get('rfid_device_online', false);
         $deviceInfo = Cache::get('rfid_device_info', []);
         $recentScans = $this->getRecentScans();
 
-        return view('rfid.portal', compact('user', 'wargaList', 'registeredCards', 'deviceOnline', 'deviceInfo', 'recentScans'));
+        return view('rfid.portal', compact(
+            'user',
+            'wargaList',
+            'registeredCards',
+            'devices',
+            'functions',
+            'detectedNewDevices',
+            'deviceOnline',
+            'deviceInfo',
+            'recentScans'
+        ));
     }
 
     /**
@@ -439,11 +556,32 @@ class RfidController extends Controller
      */
     public function portalStatus()
     {
+        $isAdmin = auth()->check() && auth()->user()->isAdmin();
         $latestScan = Cache::get('latest_rfid_scan');
-        if (auth()->check() && !auth()->user()->isAdmin() && $latestScan) {
+        if (auth()->check() && !$isAdmin && $latestScan) {
             if (!empty($latestScan['registered']) && ($latestScan['user_id'] ?? null) != auth()->id()) {
                 $latestScan = null;
             }
+        }
+
+        $devicesPayload = [];
+        $unknownDevices = [];
+        if ($isAdmin && Schema::hasTable('iot_devices')) {
+            $devicesPayload = IotDevice::with('fungsi')->orderBy('id')->get()->map(function ($d) {
+                return [
+                    'id' => $d->id,
+                    'device_id' => $d->device_id,
+                    'nama_device' => $d->nama_device,
+                    'ip_address' => $d->ip_address,
+                    'is_active' => $d->is_active,
+                    'is_online' => $d->is_online,
+                    'last_seen' => $d->last_seen_at ? $d->last_seen_at->format('H:i:s') : '-',
+                    'id_fungsi' => $d->id_fungsi,
+                    'kode_fungsi' => $d->fungsi?->kode_fungsi,
+                    'nama_fungsi' => $d->fungsi?->nama_fungsi,
+                ];
+            })->values();
+            $unknownDevices = array_values(Cache::get('unregistered_iot_devices', []));
         }
 
         return response()->json([
@@ -451,6 +589,8 @@ class RfidController extends Controller
             'device_info' => Cache::get('rfid_device_info'),
             'latest_scan' => $latestScan,
             'recent_scans' => $this->getRecentScans(),
+            'devices' => $devicesPayload,
+            'unknown_devices' => $unknownDevices,
         ]);
     }
 
@@ -509,6 +649,7 @@ class RfidController extends Controller
                     'id' => $row->id,
                     'rfid_uid' => $row->rfid_uid,
                     'device_id' => $row->device_id,
+                    'kode_fungsi' => $row->kode_fungsi ?? '-',
                     'status' => $row->status,
                     'id_user' => $row->id_user,
                     'nama' => $row->user ? $row->user->nama : null,

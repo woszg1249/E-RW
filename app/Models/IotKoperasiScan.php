@@ -11,6 +11,7 @@ class IotKoperasiScan extends Model
 
     protected $fillable = [
         'device_id',
+        'kode_fungsi',
         'nik',
         'rfid_uid',
         'id_user',

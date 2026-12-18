@@ -5,6 +5,7 @@ use App\Http\Controllers\AuthController;
 use App\Http\Controllers\BankSampahController;
 use App\Http\Controllers\BankWargaController;
 use App\Http\Controllers\DashboardController;
+use App\Http\Controllers\IotManagementController;
 use App\Http\Controllers\KegiatanController;
 use App\Http\Controllers\KeuanganController;
 use App\Http\Controllers\KoperasiController;
@@ -117,14 +118,26 @@ Route::middleware('auth')->group(function () {
     Route::post('/bank-warga/topup', [BankWargaController::class, 'topup'])->name('bank-warga.topup');
     Route::post('/bank-warga/daftar', [BankWargaController::class, 'daftarOtomatis'])->name('bank-warga.daftar');
 
-    // Portal IoT & Daftar RFID Real-Time + CRUD Pemindai Kartu
+    // Portal IoT & Daftar RFID Real-Time + CRUD Pemindai Kartu (Admin only untuk CRUD)
     Route::get('/portal-iot', [RfidController::class, 'portalIot'])->name('portal-iot.index');
     Route::get('/portal-iot/status', [RfidController::class, 'portalStatus'])->name('portal-iot.status');
     Route::post('/portal-iot/pair-warga', [RfidController::class, 'adminPairAjax'])->name('portal-iot.pair-warga')->middleware('admin');
-    Route::post('/portal-iot/cards', [RfidController::class, 'storeCard'])->name('portal-iot.cards.store');
-    Route::put('/portal-iot/cards/{id}', [RfidController::class, 'updateCard'])->name('portal-iot.cards.update');
-    Route::delete('/portal-iot/cards/{id}', [RfidController::class, 'destroyCard'])->name('portal-iot.cards.destroy');
+    Route::post('/portal-iot/cards', [RfidController::class, 'storeCard'])->name('portal-iot.cards.store')->middleware('admin');
+    Route::put('/portal-iot/cards/{id}', [RfidController::class, 'updateCard'])->name('portal-iot.cards.update')->middleware('admin');
+    Route::delete('/portal-iot/cards/{id}', [RfidController::class, 'destroyCard'])->name('portal-iot.cards.destroy')->middleware('admin');
     Route::delete('/portal-iot/scans/{id}', [RfidController::class, 'destroyScan'])->name('portal-iot.scans.destroy');
+
+    // Pendataan Device & Pendataan Fungsi IoT Multifungsi (KHUSUS ADMIN)
+    Route::middleware('admin')->prefix('admin/iot')->name('admin.iot.')->group(function () {
+        Route::post('/devices', [IotManagementController::class, 'storeDevice'])->name('devices.store');
+        Route::put('/devices/{id}', [IotManagementController::class, 'updateDevice'])->name('devices.update');
+        Route::post('/devices/{id}/switch-function', [IotManagementController::class, 'switchDeviceFunction'])->name('devices.switch');
+        Route::delete('/devices/{id}', [IotManagementController::class, 'destroyDevice'])->name('devices.destroy');
+
+        Route::post('/functions', [IotManagementController::class, 'storeFunction'])->name('functions.store');
+        Route::put('/functions/{id}', [IotManagementController::class, 'updateFunction'])->name('functions.update');
+        Route::delete('/functions/{id}', [IotManagementController::class, 'destroyFunction'])->name('functions.destroy');
+    });
 
     // UMKM Warga
     Route::get('/umkm', [UmkmController::class, 'index'])->name('umkm.index');
