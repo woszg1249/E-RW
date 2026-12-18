@@ -835,6 +835,14 @@
                 <span>Profil Akun</span>
             </a>
             @if(auth()->user()->isAdmin())
+            <a href="{{ route('admin.iot.devices.index') }}" class="nav-item-custom {{ request()->routeIs('admin.iot.devices.*') ? 'active' : '' }}">
+                <i class="fa-solid fa-microchip"></i>
+                <span>Pendataan Device IoT</span>
+            </a>
+            <a href="{{ route('admin.iot.functions.index') }}" class="nav-item-custom {{ request()->routeIs('admin.iot.functions.*') ? 'active' : '' }}">
+                <i class="fa-solid fa-sliders"></i>
+                <span>Pendataan Fungsi IoT</span>
+            </a>
             <a href="{{ route('admin.migrasi') }}" class="nav-item-custom {{ request()->routeIs('admin.migrasi*') ? 'active' : '' }}">
                 <i class="fa-solid fa-database"></i>
                 <span>Migrasi & Database</span>
@@ -1131,6 +1139,18 @@
                     </a>
                 </div>
                 @if(auth()->user()->isAdmin())
+                <div class="col-4">
+                    <a href="{{ route('admin.iot.devices.index') }}" class="p-3 bg-light rounded-3 text-center d-block text-decoration-none text-dark border">
+                        <i class="fa-solid fa-microchip fs-4 text-success mb-1 d-block"></i>
+                        <span class="small fw-semibold" style="font-size: 0.75rem;">Device IoT</span>
+                    </a>
+                </div>
+                <div class="col-4">
+                    <a href="{{ route('admin.iot.functions.index') }}" class="p-3 bg-light rounded-3 text-center d-block text-decoration-none text-dark border">
+                        <i class="fa-solid fa-sliders fs-4 text-primary mb-1 d-block"></i>
+                        <span class="small fw-semibold" style="font-size: 0.75rem;">Fungsi IoT</span>
+                    </a>
+                </div>
                 <div class="col-4">
                     <a href="{{ route('warga.index') }}" class="p-3 bg-light rounded-3 text-center d-block text-decoration-none text-dark border">
                         <i class="fa-solid fa-users fs-4 text-primary mb-1 d-block"></i>

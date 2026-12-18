@@ -572,6 +572,7 @@ class RfidController extends Controller
                     'id' => $d->id,
                     'device_id' => $d->device_id,
                     'nama_device' => $d->nama_device,
+                    'lokasi' => $d->lokasi ?? '-',
                     'ip_address' => $d->ip_address,
                     'is_active' => $d->is_active,
                     'is_online' => $d->is_online,

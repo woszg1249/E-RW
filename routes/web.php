@@ -129,11 +129,13 @@ Route::middleware('auth')->group(function () {
 
     // Pendataan Device & Pendataan Fungsi IoT Multifungsi (KHUSUS ADMIN)
     Route::middleware('admin')->prefix('admin/iot')->name('admin.iot.')->group(function () {
+        Route::get('/devices', [IotManagementController::class, 'devicesIndex'])->name('devices.index');
         Route::post('/devices', [IotManagementController::class, 'storeDevice'])->name('devices.store');
         Route::put('/devices/{id}', [IotManagementController::class, 'updateDevice'])->name('devices.update');
         Route::post('/devices/{id}/switch-function', [IotManagementController::class, 'switchDeviceFunction'])->name('devices.switch');
         Route::delete('/devices/{id}', [IotManagementController::class, 'destroyDevice'])->name('devices.destroy');
 
+        Route::get('/functions', [IotManagementController::class, 'functionsIndex'])->name('functions.index');
         Route::post('/functions', [IotManagementController::class, 'storeFunction'])->name('functions.store');
         Route::put('/functions/{id}', [IotManagementController::class, 'updateFunction'])->name('functions.update');
         Route::delete('/functions/{id}', [IotManagementController::class, 'destroyFunction'])->name('functions.destroy');

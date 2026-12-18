@@ -10,6 +10,35 @@ use Illuminate\Support\Facades\Cache;
 class IotManagementController extends Controller
 {
     /**
+     * Halaman Terpisah: Pendataan Device IoT (Online vs Offline Terpisah - Khusus Admin)
+     */
+    public function devicesIndex()
+    {
+        $devices = IotDevice::with('fungsi')->orderBy('id')->get();
+        $onlineDevices = $devices->filter(fn ($d) => $d->is_active && $d->is_online)->values();
+        $offlineDevices = $devices->filter(fn ($d) => !$d->is_active || !$d->is_online)->values();
+        $functions = IotFunction::where('is_active', true)->orderBy('id')->get();
+        $detectedNewDevices = Cache::get('unregistered_iot_devices', []);
+
+        return view('iot.devices', compact(
+            'devices',
+            'onlineDevices',
+            'offlineDevices',
+            'functions',
+            'detectedNewDevices'
+        ));
+    }
+
+    /**
+     * Halaman Terpisah: Pendataan Master Fungsi IoT (Khusus Admin)
+     */
+    public function functionsIndex()
+    {
+        $functions = IotFunction::with(['devices' => fn ($q) => $q->orderBy('id')])->orderBy('id')->get();
+        return view('iot.functions', compact('functions'));
+    }
+
+    /**
      * Tambah Device IoT ESP32 Baru (Khusus Admin)
      */
     public function storeDevice(Request $request)
@@ -172,3 +201,4 @@ class IotManagementController extends Controller
         return back()->with('success', "Fungsi IoT [{$name}] berhasil dihapus.");
     }
 }
+
